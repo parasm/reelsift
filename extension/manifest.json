@@ -1,0 +1,18 @@
+{
+  "manifest_version": 2,
+  "name": "reelsift collector",
+  "version": "0.3.1",
+  "description": "Collects the reel links in one Instagram DM conversation, and your saved posts, and hands them to the reelsift app running on this computer.",
+  "browser_specific_settings": {
+    "gecko": { "id": "reelsift@localhost" }
+  },
+  "permissions": ["storage", "tabs", "<all_urls>"],
+  "background": { "scripts": ["config.js", "background.js"] },
+  "content_scripts": [
+    {
+      "matches": ["https://www.instagram.com/*"],
+      "js": ["config.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

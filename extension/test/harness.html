@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<!--
+  Offline test for content.js against a stand-in for an Instagram DM page:
+  a scrolling message list that loads older messages when scrolled to the top.
+  Open with ?reverse=1 to lay the list out bottom-up (column-reverse) instead.
+  Run headless and read the JSON in <pre id="result">:
+    msedge --headless=new --virtual-time-budget=240000 --dump-dom file:///.../harness.html
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>running</title>
+<style>
+  body { margin: 0; display: flex; height: 800px; font: 14px sans-serif; }
+  #threads { width: 300px; height: 800px; overflow-y: auto; }
+  #threads div { height: 70px; }
+  #pane { width: 720px; height: 600px; overflow-y: auto; overflow-anchor: none; }
+  #pane.reverse { display: flex; flex-direction: column-reverse; }
+  .row { display: flex; padding: 6px 12px; flex: none; }
+  .row.me { justify-content: flex-end; }
+  .row.stamp { justify-content: center; color: #777; font-size: 12px; }
+  .bubble { max-width: 320px; padding: 8px; background: #eee; }
+  .card { display: block; width: 220px; }
+  .card img, .fiber img { display: block; width: 220px; height: 300px; background: #ccc; }
+</style>
+</head>
+<body>
+<div id="threads"></div>
+<div id="pane"></div>
+<pre id="result"></pre>
+
+<script>
+  const reverse = new URLSearchParams(location.search).has('reverse');
+  const captured = [];
+  let library = new Set();
+  window.browser = {
+    runtime: {
+      sendMessage: async (msg) => {
+        if (msg.type === 'ingest') captured.push(JSON.parse(JSON.stringify(msg)));
+        if (msg.type !== 'ingest') return { running: false, done: 0, failed: 0, note: '' };
+        // Like the app's JSON reader, refuse a batch holding half of a character.
+        const halves = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+        if ((msg.payload.items || []).some((item) => halves.test(item.preview || ''))) {
+          window.rejectedBatches = (window.rejectedBatches || 0) + 1;
+          return { ok: false, error: 'the app answered HTTP 400' };
+        }
+        for (const item of msg.payload.items || []) library.add(item.url);
+        return { ok: true, new: 0, total: library.size, pending: 0 };
+      },
+      onMessage: { addListener: () => {} },
+    },
+    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+  };
+</script>
+<script src="../config.js"></script>
+<script>
+  REELSIFT.testPath = '/direct/t/114777749911514/';
+  REELSIFT.scanEveryMs = 500;
+  REELSIFT.giveUpAfterStuckSteps = 45;
+</script>
+
+<script>
+  const pane = document.getElementById('pane');
+  if (reverse) pane.classList.add('reverse');
+  for (let i = 0; i < 40; i++) {
+    const d = document.createElement('div');
+    d.innerHTML = '<a href="https://www.instagram.com/direct/t/' + (1000 + i) + '/">someone</a>';
+    document.getElementById('threads').append(d);
+  }
+
+  const IMG = 'https://scontent-xyz1-1.cdninstagram.com/v/t51/thumb.jpg';
+  function row(sender, html) {
+    const r = document.createElement('div');
+    r.className = 'row ' + sender;
+    r.innerHTML = html;
+    return r;
+  }
+  const text = (sender, t) => row(sender, '<div class="bubble">' + t + '</div>');
+  // One card's caption is 399 letters and then an emoji, so that cutting it at
+  // 400 characters splits the emoji in half.
+  const captionOf = (code) => (code === 'OLD2_BBBB2' ? 'a'.repeat(399) + '\u{1F600}' : 'some.creator The caption of ' + code);
+  const reel = (sender, code, kind = 'reel') => row(sender,
+    '<a class="card" role="link" href="https://www.instagram.com/' + kind + '/' + code + '/?id=123">' +
+    '<img alt="" src="' + IMG + '"><span>' + captionOf(code) + '</span></a>');
+  // A share card with no href anywhere in the markup, only in React's data.
+  function fiberCard(sender, code) {
+    const r = row(sender, '<div class="fiber" role="button"><img alt="" src="' + IMG + '"></div>');
+    r.firstChild['__reactFiber$test'] = {
+      memoizedProps: { onClick: () => {} },
+      return: { memoizedProps: { attachment: { url: 'https://www.instagram.com/reel/' + code + '/' } }, return: null },
+    };
+    return r;
+  }
+  const filler = (n) => Array.from({ length: n }, (_, i) => text(i % 2 ? 'me' : 'them', 'just chatting ' + i));
+  // The time stamp the chat shows above a burst of messages, in the formats it uses.
+  const stamp = (t) => row('stamp', '<div><span>' + t + '</span></div>');
+  const STAMPS = {
+    A: 'Jan 5, 2025, 9:00 AM', B: '3/14/25, 10:30 PM', C: 'Wed, Jul 9, 2025, 6:45 PM',
+    D: 'Nov 2, 8:15 PM', E: 'Yesterday 7:05 PM', F: '9:41 AM',
+  };
+
+  // Oldest batch first; within a batch, oldest row first. Batch 1 starts without
+  // a time stamp: its first reel belongs to the last stamp of batch 2.
+  const batches = [3, 2, 1].map((b) => [
+    ...(b === 3 ? [stamp(STAMPS.A)] : b === 2 ? [stamp(STAMPS.B)] : []),
+    ...filler(12),
+    reel('them', 'OLD' + b + '_AAAA1'),
+    ...(b === 1 ? [stamp(STAMPS.D)] : []),
+    ...filler(10),
+    reel('me', 'OLD' + b + '_MINE1'),
+    reel('them', 'OLD' + b + '_BBBB2'),
+    ...filler(14),
+    ...(b === 2 ? [stamp(STAMPS.C)] : []),
+    text('them', '12:30'),          // a message that looks like a time is not a time stamp
+    reel('them', 'OLD' + b + '_CCCC3', 'p'),
+    ...filler(8),
+  ]);
+  const newest = [
+    stamp(STAMPS.E),
+    ...filler(6),
+    reel('them', 'NEW0_AAAA1'),
+    text('me', 'haha'),
+    reel('me', 'NEW0_MINE1'),
+    fiberCard('them', 'NEW0_FIBER'),
+    text('them', 'look <a href="https://l.instagram.com/?u=' +
+      encodeURIComponent('https://www.instagram.com/reels/NEW0_TEXT1/?igsh=abc') + '">https://www.instagram.com/reels/NEW0_TEXT1/</a>'),
+    reel('them', 'NEW0_AAAA1'),   // the same reel sent a second time
+    text('them', 'profile <a href="https://www.instagram.com/some.creator/">@some.creator</a>'),
+    stamp(STAMPS.F),
+    reel('them', 'NEW0_LAST9'),
+    text('me', 'ok!'),
+  ];
+  const today = new Date();
+  const at = (y, mo, d, h, mi) => Math.floor(new Date(y, mo, d, h, mi).getTime() / 1000);
+  const [Y, M, D] = [today.getFullYear(), today.getMonth(), today.getDate()];
+  const nov2 = at(Y, 10, 2, 20, 15) * 1000 > today.getTime() + 86400000 ? at(Y - 1, 10, 2, 20, 15) : at(Y, 10, 2, 20, 15);
+  const WHEN = {
+    A: at(2025, 0, 5, 9, 0), B: at(2025, 2, 14, 22, 30), C: at(2025, 6, 9, 18, 45),
+    D: nov2, E: at(Y, M, D - 1, 19, 5), F: at(Y, M, D, 9, 41),
+  };
+  const expectedSent = {
+    OLD3_AAAA1: 'A', OLD3_MINE1: 'A', OLD3_BBBB2: 'A', OLD3_CCCC3: 'A',
+    OLD2_AAAA1: 'B', OLD2_MINE1: 'B', OLD2_BBBB2: 'B', OLD2_CCCC3: 'C',
+    OLD1_AAAA1: 'C', OLD1_MINE1: 'D', OLD1_BBBB2: 'D', OLD1_CCCC3: 'D',
+    NEW0_AAAA1: 'E', NEW0_MINE1: 'E', NEW0_FIBER: 'E', NEW0_TEXT1: 'E', NEW0_LAST9: 'F',
+  };
+  const expectedOrder = [
+    ...[3, 2, 1].flatMap((b) => ['AAAA1', 'MINE1', 'BBBB2', 'CCCC3'].map((s) => 'OLD' + b + '_' + s)),
+    'NEW0_AAAA1', 'NEW0_MINE1', 'NEW0_FIBER', 'NEW0_TEXT1', 'NEW0_LAST9',
+  ];
+
+  // Adds rows that are older than everything already in the list.
+  function addOlder(rows) {
+    if (reverse) {
+      for (const r of rows.slice().reverse()) pane.append(r);       // DOM order is newest first
+    } else {
+      const before = pane.scrollHeight;
+      pane.prepend(...rows);
+      pane.scrollTop += pane.scrollHeight - before;                 // what scroll anchoring would do
+    }
+  }
+  addOlder(newest);
+  if (!reverse) pane.scrollTop = pane.scrollHeight;
+
+  let loading = false;
+  // Polled rather than driven by scroll events: headless browsers running on virtual
+  // time produce frames (and with them scroll events) too irregularly to rely on.
+  setInterval(() => {
+    const top = reverse ? pane.scrollTop + (pane.scrollHeight - pane.clientHeight) : pane.scrollTop;
+    if (top > 60 || loading || !batches.length) return;
+    loading = true;
+    setTimeout(() => { addOlder(batches.pop()); loading = false; }, 700);
+  }, 100);
+</script>
+<script src="../content.js"></script>
+
+<script>
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  (async () => {
+    const out = { reverse };
+    try {
+      await sleep(1500);
+      const widget = document.getElementById('reelsift-widget');
+      out.widgetBeforeScan = widget ? widget.innerText : null;
+      out.passiveLinks = captured.flatMap((m) => m.payload.items.map((i) => i.url.split('/')[4]));
+      [...widget.querySelectorAll('button')].find((b) => /scan/i.test(b.textContent)).click();
+
+      let final = null;
+      for (let i = 0; i < 2000 && !final; i++) {
+        await sleep(200);
+        final = captured.find((m) => m.type === 'ingest' && m.payload.order);
+      }
+      await sleep(600);
+      const items = new Map();
+      for (const m of captured) for (const it of m.payload.items) items.set(it.url.split('/')[4], it);
+      const sender = (c) => (items.get(c) || {}).sender;
+      out.finished = !!final;
+      out.order = final && final.payload.order;
+      out.orderCorrect = JSON.stringify(out.order) === JSON.stringify(expectedOrder);
+      out.sendersCorrect = expectedOrder.every((c) => sender(c) === (c.includes('MINE') ? 'me' : 'them'));
+      out.senders = Object.fromEntries(expectedOrder.map((c) => [c, sender(c)]));
+      out.postKeptAsPost = (items.get('OLD1_CCCC3') || {}).url === 'https://www.instagram.com/p/OLD1_CCCC3/';
+      out.sample = items.get('OLD2_AAAA1');
+      out.batchesLeft = batches.length;
+      out.widgetAfterScan = widget.innerText;
+      out.wrongDates = Object.entries(expectedSent)
+        .filter(([c, k]) => (items.get(c) || {}).sent_at !== WHEN[k])
+        .map(([c, k]) => c + ': got ' + (items.get(c) || {}).sent_at + ', want ' + k + ' ' + WHEN[k]);
+      out.scan = final && final.payload.scan;
+      out.scanReportCorrect = !!out.scan && out.scan.running === false && out.scan.oldest_stamp === STAMPS.A &&
+        out.scan.unread_stamps.length === 0 && out.scan.found === expectedOrder.length &&
+        out.scan.dated === expectedOrder.length && /start of the conversation/.test(out.scan.note);
+      out.heartbeats = captured.filter((m) => m.payload.scan && m.payload.scan.running).length;
+      out.rejectedBatches = window.rejectedBatches || 0;
+      out.libraryHasAll = expectedOrder.every((c) => [...library].some((u) => u.includes('/' + c + '/')));
+      out.pass = out.finished && out.orderCorrect && out.sendersCorrect && out.postKeptAsPost && out.batchesLeft === 0 &&
+        out.wrongDates.length === 0 && out.scanReportCorrect && out.heartbeats > 0 &&
+        out.rejectedBatches === 0 && out.libraryHasAll;
+    } catch (e) {
+      out.error = String(e && e.stack || e);
+    }
+    document.getElementById('result').textContent = JSON.stringify(out, null, 1);
+    document.title = 'done';
+  })();
+</script>
+</body>
+</html>

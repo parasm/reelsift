@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<!--
+  Offline test for content.js against a stand-in for Instagram's "Saved" page:
+  a grid of tiles that loads more as the page is scrolled down.
+  Run headless and read the JSON in <pre id="result">:
+    msedge --headless=new --virtual-time-budget=400000 --dump-dom file:///.../saved.html
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>running</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  nav { height: 120px; }
+  main { display: grid; grid-template-columns: repeat(3, 300px); gap: 4px; width: 908px; }
+  main a { display: block; height: 300px; }
+  main img { display: block; width: 300px; height: 300px; background: #ccc; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="https://www.instagram.com/someone/">someone</a>
+  <a href="https://www.instagram.com/someone/saved/">Saved</a>
+</nav>
+<main id="grid"></main>
+<pre id="result"></pre>
+
+<script>
+  const captured = [];
+  let library = new Set();
+  window.browser = {
+    runtime: {
+      sendMessage: async (msg) => {
+        if (msg.type === 'ingest') captured.push(JSON.parse(JSON.stringify(msg)));
+        if (msg.type !== 'ingest') return { running: false, done: 0, failed: 0, note: '' };
+        for (const item of msg.payload.items || []) library.add(item.url);
+        return { ok: true, new: 0, total: library.size, pending: 0 };
+      },
+      onMessage: { addListener: () => {} },
+    },
+    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+  };
+</script>
+<script src="../config.js"></script>
+<script>
+  REELSIFT.testPath = '/someone/saved/all-posts/';
+  REELSIFT.scanEveryMs = 500;
+  REELSIFT.savedGiveUpAfterStuckSteps = 12;
+</script>
+
+<script>
+  const grid = document.getElementById('grid');
+  const IMG = 'https://scontent-xyz1-1.cdninstagram.com/v/t51/thumb.jpg';
+  const TOTAL = 66;
+  const PER_BATCH = 12;
+  const code = (i) => 'SAVED' + String(i).padStart(3, '0') + 'xx';
+  // Every fifth tile is a reel; the rest are linked as posts, as Instagram does.
+  const kind = (i) => (i % 5 === 0 ? 'reel' : 'p');
+  let loaded = 0;
+  function addBatch() {
+    for (let n = 0; n < PER_BATCH && loaded < TOTAL; n++, loaded++) {
+      const a = document.createElement('a');
+      a.href = 'https://www.instagram.com/' + kind(loaded) + '/' + code(loaded) + '/';
+      a.innerHTML = '<img alt="Photo by creator' + loaded + '. May be an image of food." src="' + IMG + '">';
+      grid.append(a);
+    }
+  }
+  addBatch();
+
+  let loading = false;
+  setInterval(() => {
+    const el = document.scrollingElement;
+    if (loading || loaded >= TOTAL || el.scrollTop + el.clientHeight < el.scrollHeight - 200) return;
+    loading = true;
+    setTimeout(() => { addBatch(); loading = false; }, 700);
+  }, 100);
+</script>
+<script src="../content.js"></script>
+
+<script>
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  (async () => {
+    const out = {};
+    try {
+      await sleep(1500);
+      const widget = document.getElementById('reelsift-widget');
+      out.widgetBeforeScan = widget ? widget.innerText : null;
+      out.passive = captured.reduce((n, m) => n + m.payload.items.length, 0);
+      [...widget.querySelectorAll('button')].find((b) => /scan/i.test(b.textContent)).click();
+
+      let final = null;
+      for (let i = 0; i < 2000 && !final; i++) {
+        await sleep(200);
+        final = captured.find((m) => m.type === 'ingest' && m.payload.order);
+      }
+      await sleep(600);
+      const items = new Map();
+      for (const m of captured) for (const it of m.payload.items) items.set(it.url.split('/')[4], it);
+      const want = Array.from({ length: TOTAL }, (_, i) => code(i));
+      out.finished = !!final;
+      out.loaded = loaded;
+      out.collected = items.size;
+      out.allCollected = want.every((c) => items.has(c));
+      out.allMarkedSaved = captured.every((m) => m.payload.collection === 'saved');
+      out.orderCorrect = !!final && JSON.stringify(final.payload.order) === JSON.stringify(want);
+      out.kindsCorrect = want.every((c, i) => (items.get(c) || {}).url === 'https://www.instagram.com/' + kind(i) + '/' + c + '/');
+      out.sample = items.get(code(40));
+      out.scan = final && final.payload.scan;
+      out.widgetAfterScan = widget.innerText;
+      out.pass = out.finished && out.loaded === TOTAL && out.allCollected && out.allMarkedSaved && out.orderCorrect &&
+        out.kindsCorrect && !!out.sample && /creator40/.test(out.sample.preview || '') &&
+        /end of your saved posts/.test((out.scan || {}).note || '');
+    } catch (e) {
+      out.error = String(e && e.stack || e);
+    }
+    document.getElementById('result').textContent = JSON.stringify(out, null, 1);
+    document.title = 'done';
+  })();
+</script>
+</body>
+</html>

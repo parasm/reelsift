@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<!--
+  Offline test for the capture loop in background.js. A pretend app hands out
+  reels the way a forgetful one would (the same reel more than once, frames
+  refused) and a pretend capture window answers for the page script.
+  Run headless and read the JSON in <pre id="result">.
+-->
+<html>
+<head><meta charset="utf-8"><title>running</title></head>
+<body>
+<pre id="result"></pre>
+<script>
+  let onMessage = null;
+  const opened = [];        // { code, at } for every reel page opened
+  let currentCode = null;
+  let pageAnswer = (code) => ({ frames: [{ t: 1, data: 'data:image/jpeg;base64,AAAA' }], duration: 8 });
+  const openReel = (url) => { currentCode = url.split('/')[4]; opened.push({ code: currentCode, at: Date.now() }); };
+  window.browser = {
+    runtime: { onMessage: { addListener: (fn) => { onMessage = fn; } } },
+    windows: { create: async ({ url }) => { openReel(url); return { id: 1, tabs: [{ id: 7 }] }; } },
+    tabs: {
+      update: async (id, { url }) => { openReel(url); },
+      sendMessage: async (id, msg) => (msg.shortcode === currentCode ? pageAnswer(currentCode) : { pending: true }),
+    },
+  };
+
+  // The pretend app.
+  const calls = [];         // every request, in order
+  const posts = [];         // bodies of /capture/frames
+  let nextReel = () => ({ ok: true, done: true, remaining: 0 });
+  let takeFrames = (body) => ({ status: 200, json: { ok: true, saved: body.frames.length } });
+  window.fetch = async (url, init) => {
+    const path = url.replace('http://127.0.0.1:7878', '');
+    const body = init && init.body ? JSON.parse(init.body) : null;
+    calls.push(path);
+    let status = 200;
+    let json = { ok: true };
+    if (path.startsWith('/capture/next')) json = nextReel(path);
+    else if (path === '/capture/frames') { posts.push(body); ({ status, json } = takeFrames(body)); }
+    return { ok: status < 400, status, json: async () => json };
+  };
+</script>
+<script src="../config.js"></script>
+<script src="../background.js"></script>
+<script>
+  const reel = (code, remaining) => ({ ok: true, done: false, shortcode: code, url: `https://www.instagram.com/reel/${code}/`, remaining });
+  const run = async () => {
+    await onMessage({ type: 'capture-start' });
+    for (let i = 0; i < 4000 && cap.running; i++) await sleep(50);
+    return onMessage({ type: 'capture-status' });
+  };
+  const opens = (code) => opened.filter((o) => o.code === code).length;
+
+  (async () => {
+    const out = {};
+    try {
+      REELSIFT.capturePauseMs = [0, 0]; // only the 1 s floor is left
+
+      // 1. An app that forgets: it offers AAAAA again after it was delivered,
+      //    and only moves on when told to skip it (as the current app does).
+      const queue = ['AAAAA', 'AAAAA', 'BBBBB', 'AAAAA', 'CCCCC'];
+      nextReel = (path) => {
+        const skip = (path.split('skip=')[1] || '').split(',');
+        while (queue.length && skip.includes(queue[0])) queue.shift();
+        return queue.length ? reel(queue.shift(), queue.length + 1) : { ok: true, done: true, remaining: 0 };
+      };
+      let st = await run();
+      out.first = { done: st.done, repeats: st.repeats, note: st.note };
+      out.openedOnceEach = opens('AAAAA') === 1 && opens('BBBBB') === 1 && opens('CCCCC') === 1 && opened.length === 3;
+      out.gapsMs = opened.slice(1).map((o, i) => o.at - opened[i].at);
+      out.gapRespected = out.gapsMs.every((g) => g >= 1000);
+      out.frameDeliveries = posts.map((p) => p.shortcode).join(',');
+
+      // 2. An older app that ignores "skip" and offers a delivered reel forever:
+      //    capture stops with a note instead of capturing it again.
+      nextReel = () => reel('AAAAA', 5);
+      st = await run();
+      out.oldAppNote = st.note;
+      out.oldAppStopped = opens('AAAAA') === 1 && /already captured/.test(st.note);
+
+      // 3. Starting twice at once runs one loop, not two.
+      const q3 = ['DDDDD'];
+      nextReel = () => (q3.length ? reel(q3.shift(), 1) : { ok: true, done: true, remaining: 0 });
+      onMessage({ type: 'capture-start' });
+      st = await run();
+      out.oneLoop = opens('DDDDD') === 1 && posts.filter((p) => p.shortcode === 'DDDDD').length === 1;
+
+      // 4. The app refuses a reel's frames: it is reported as failed and the
+      //    next reel is still captured.
+      const q4 = ['EEEEE', 'FFFFF'];
+      nextReel = () => (q4.length ? reel(q4.shift(), q4.length + 1) : { ok: true, done: true, remaining: 0 });
+      takeFrames = (body) => (body.shortcode === 'EEEEE' && body.frames.length
+        ? { status: 400, json: { ok: false } }
+        : { status: 200, json: { ok: true, saved: body.frames.length } });
+      const failedBefore = cap.failed;
+      st = await run();
+      const e = posts.filter((p) => p.shortcode === 'EEEEE');
+      out.refusedFrames = { posts: e.length, lastHadFrames: e[e.length - 1].frames.length, note: st.note };
+      out.movedOnAfterRefusal = cap.failed === failedBefore + 1 && opens('EEEEE') === 1 && opens('FFFFF') === 1
+        && e[e.length - 1].frames.length === 0 && /refus|would not take/.test(e[e.length - 1].error);
+
+      // 5. The app says "already had it": counted as a repeat, not captured again.
+      takeFrames = (body) => ({ status: 200, json: { ok: true, saved: 4, duplicate: true } });
+      const q5 = ['GGGGG', 'GGGGG'];
+      nextReel = (path) => (q5.length && !path.includes('GGGGG') ? reel(q5.shift(), 1) : { ok: true, done: true, remaining: 0 });
+      const before = { done: cap.done, repeats: cap.repeats };
+      st = await run();
+      out.duplicateCounted = cap.done === before.done && cap.repeats === before.repeats + 2 && opens('GGGGG') === 1;
+
+      // 6. Instagram turns the window away: capture stops, the reel is put
+      //    back, nothing is reported as failed.
+      takeFrames = (body) => ({ status: 200, json: { ok: true, saved: body.frames.length } });
+      nextReel = () => reel('HHHHH', 9);
+      pageAnswer = () => ({ frames: [], blocked: true, error: 'Instagram says to wait a few minutes before trying again' });
+      const callsBefore = calls.length;
+      st = await run();
+      const during = calls.slice(callsBefore);
+      out.blockedNote = st.note;
+      out.blockedStops = /wait a few minutes/.test(st.note) && during.includes('/capture/release')
+        && !during.includes('/capture/frames') && opens('HHHHH') === 1;
+
+      out.pass = out.openedOnceEach && out.gapRespected && out.first.done === 3 && out.first.repeats === 1
+        && out.frameDeliveries.startsWith('AAAAA,BBBBB,CCCCC') && out.oldAppStopped && out.oneLoop
+        && out.movedOnAfterRefusal && out.duplicateCounted && out.blockedStops;
+    } catch (e) {
+      out.crash = String((e && e.stack) || e);
+    }
+    document.getElementById('result').textContent = JSON.stringify(out);
+    document.title = 'done';
+  })();
+</script>
+</body>
+</html>

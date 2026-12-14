@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>reelsift</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --panel: #ffffff; --ink: #1d1c1a; --soft: #6b6862; --line: #e3e0da;
+    --accent: #2c5d8a; --accent-ink: #ffffff; --chip: #ecebe6; --warn: #a2551a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16171a; --panel: #1f2125; --ink: #ecebe7; --soft: #9b9993; --line: #30333a;
+      --accent: #7fb0dc; --accent-ink: #10202e; --chip: #2a2d33; --warn: #e0a070;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 28px 20px 80px; }
+  h1 { font-size: 22px; margin: 0; font-weight: 650; }
+  #stats { color: var(--soft); font-size: 13px; margin: 4px 0 22px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .ask { display: flex; gap: 8px; }
+  input, select, button, textarea { font: inherit; color: inherit; }
+  input[type=text], select {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; min-width: 0;
+  }
+  .ask input { flex: 1; }
+  button { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 7px;
+           padding: 8px 14px; cursor: pointer; font-weight: 600; }
+  button:disabled { opacity: .55; cursor: default; }
+  button.quiet { background: none; color: var(--accent); padding: 0; font-weight: 500; font-size: 13px; }
+  #answer { white-space: pre-wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  #answer:empty { display: none; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 22px 0 6px; }
+  .filters input { flex: 1 1 220px; }
+  #count { color: var(--soft); font-size: 13px; margin: 0 0 12px; }
+  .reel { display: flex; gap: 14px; padding: 14px; margin-bottom: 10px; }
+  .thumb { flex: 0 0 76px; height: 135px; border-radius: 7px; background: var(--chip); object-fit: cover; }
+  .body { min-width: 0; flex: 1; }
+  .meta { color: var(--soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+  .chip { background: var(--chip); color: var(--ink); border-radius: 99px; padding: 1px 9px; font-size: 12px; }
+  .summary { margin: 6px 0 4px; }
+  .action { font-weight: 600; }
+  .why, .note { color: var(--soft); font-size: 13px; }
+  .note { color: var(--warn); }
+  .tags { color: var(--soft); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+  a { color: var(--accent); overflow-wrap: anywhere; }
+  .empty { color: var(--soft); text-align: center; padding: 40px 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>reelsift</h1>
+  <div id="stats">Loading…</div>
+
+  <form class="panel" id="askForm">
+    <div class="ask">
+      <input type="text" id="question" placeholder="Ask about the reels: which restaurants has she wanted to try?" autocomplete="off">
+      <button id="askBtn">Ask</button>
+    </div>
+    <div id="answer"></div>
+  </form>
+
+  <div class="filters">
+    <input type="text" id="q" placeholder="Search summaries, captions, tags, places…" autocomplete="off">
+    <select id="category"><option value="">All categories</option></select>
+    <select id="sender">
+      <option value="notme">Sent to me</option>
+      <option value="saved">My saved posts</option>
+      <option value="me">Sent by me</option>
+      <option value="">Everything</option>
+    </select>
+    <select id="status">
+      <option value="analyzed">Analyzed</option>
+      <option value="pending">Waiting</option>
+      <option value="failed">Failed</option>
+      <option value="">Any status</option>
+    </select>
+  </div>
+  <div id="count"></div>
+  <div id="list"></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+const pretty = (s) => (s || '').replace(/_/g, ' ');
+
+async function post(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  return r.json();
+}
+
+// Puts text into `node`, turning URLs into links.
+function linkify(node, text) {
+  node.textContent = '';
+  const parts = text.split(/(https?:\/\/[^\s)]+)/g);
+  for (const part of parts) {
+    if (/^https?:\/\//.test(part)) {
+      const a = el('a', null, part);
+      a.href = part; a.target = '_blank'; a.rel = 'noopener';
+      node.append(a);
+    } else {
+      node.append(part);
+    }
+  }
+}
+
+async function loadStats() {
+  const s = await (await fetch('/api/stats')).json();
+  const st = s.by_status || {};
+  const bits = [`${s.total} links`, `${st.analyzed || 0} analyzed`];
+  if (st.pending) bits.push(`${st.pending} waiting`);
+  if (st.failed) bits.push(`${st.failed} failed`);
+  if (!s.analyzing) bits.push('analysis is off (no Claude credentials)');
+  $('stats').textContent = bits.join(' · ');
+
+  const sel = $('category'), current = sel.value;
+  sel.length = 1;
+  for (const c of s.categories || []) {
+    const o = el('option', null, `${pretty(c.name)} (${c.count})`);
+    o.value = c.name;
+    sel.append(o);
+  }
+  sel.value = current;
+}
+
+function card(r) {
+  const row = el('div', 'panel reel');
+  if (r.has_thumb) {
+    const img = el('img', 'thumb');
+    img.src = `/thumb/${r.shortcode}`; img.alt = ''; img.loading = 'lazy';
+    row.append(img);
+  } else {
+    row.append(el('div', 'thumb'));
+  }
+  const body = el('div', 'body');
+  const meta = el('div', 'meta');
+  meta.append(el('span', null, ({ posted: 'posted ', collected: 'collected ' }[r.date_kind] || '') + r.date));
+  if (r.category) meta.append(el('span', 'chip', pretty(r.category)));
+  if (r.intent && r.intent !== 'unclear') meta.append(el('span', null, pretty(r.intent)));
+  if (r.author) meta.append(el('span', null, '@' + r.author));
+  if (r.sender === 'me') meta.append(el('span', null, 'sent by me'));
+  if (r.saved) meta.append(el('span', null, 'saved by me'));
+  body.append(meta);
+
+  if (r.status === 'analyzed') {
+    body.append(el('div', 'summary', r.summary));
+    if (r.action_item) body.append(el('div', 'action', '→ ' + r.action_item));
+    if (r.why_sent) body.append(el('div', 'why', r.why_sent));
+    if (r.basis === 'thumbnail' || r.basis === 'text') {
+      body.append(el('div', 'note', `Based on the ${r.basis} only; the video could not be fetched.`));
+    }
+    const tags = [...(r.places || []), ...(r.products || []), ...(r.tags || [])];
+    if (tags.length) body.append(el('div', 'tags', tags.join(' · ')));
+  } else {
+    body.append(el('div', 'summary', r.preview || (r.status === 'pending' ? 'Waiting to be analyzed.' : 'Not analyzed.')));
+    if (r.error) body.append(el('div', 'note', r.error));
+  }
+
+  const foot = el('div', 'meta');
+  const a = el('a', null, 'Open reel');
+  a.href = r.url; a.target = '_blank'; a.rel = 'noopener';
+  foot.append(a);
+  if (r.status !== 'pending') {
+    const again = el('button', 'quiet', 'Analyze again');
+    again.type = 'button';
+    again.onclick = async () => { await post('/api/retry', { shortcode: r.shortcode }); refresh(); };
+    foot.append(again);
+  }
+  body.append(foot);
+  row.append(body);
+  return row;
+}
+
+let seq = 0;
+async function loadList() {
+  const mine = ++seq;
+  const res = await post('/api/reels', {
+    q: $('q').value, category: $('category').value, sender: $('sender').value, status: $('status').value,
+  });
+  if (mine !== seq) return;
+  const list = $('list');
+  list.textContent = '';
+  const reels = res.reels || [];
+  $('count').textContent = reels.length ? `${reels.length} shown` : '';
+  if (!reels.length) {
+    list.append(el('div', 'empty', 'Nothing here yet. Open the conversation in Firefox with the extension loaded, or change the filters.'));
+  }
+  for (const r of reels) list.append(card(r));
+}
+
+function refresh() { loadStats(); loadList(); }
+
+let timer;
+$('q').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(loadList, 200); });
+for (const id of ['category', 'sender', 'status']) $(id).addEventListener('change', loadList);
+
+$('askForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const question = $('question').value.trim();
+  if (!question) return;
+  $('askBtn').disabled = true;
+  $('answer').textContent = 'Thinking…';
+  try {
+    const res = await post('/api/ask', { question });
+    linkify($('answer'), res.ok ? res.answer : 'Could not answer: ' + res.error);
+  } catch (err) {
+    $('answer').textContent = 'Could not reach the app: ' + err;
+  }
+  $('askBtn').disabled = false;
+});
+
+refresh();
+setInterval(loadStats, 15000);
+</script>
+</body>
+</html>
